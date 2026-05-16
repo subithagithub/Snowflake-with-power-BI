@@ -1,0 +1,263 @@
+CREATE DATABASE ride_db;
+CREATE SCHEMA ride_db.fleet;
+USE DATABASE ride_db;
+USE SCHEMA fleet;
+
+CREATE OR REPLACE TABLE rider(
+riderId STRING,
+riderName STRING,
+mobileNumber STRING,
+city STRING,
+riderStatus STRING
+);
+
+CREATE OR REPLACE TABLE driver(
+driverId STRING,
+driverName STRING,
+vehicleType STRING,
+licenseNumber STRING,
+driverStatus STRING
+);
+
+CREATE OR REPLACE TABLE ride(
+rideId STRING,
+riderId STRING,
+driverId STRING,
+rideDistance NUMBER,
+fareAmount NUMBER,
+rideStatus STRING
+);
+
+CREATE OR REPLACE TABLE payment_transactions(
+transactionId STRING,
+rideId STRING,
+paymentAmount NUMBER,
+paymentMode STRING,
+paymentStatus STRING
+);
+
+CREATE OR REPLACE TABLE ride_alerts(
+alertId STRING,
+rideId STRING,
+alertReason STRING,
+riskScore NUMBER,
+alertStatus STRING
+);
+
+CREATE OR REPLACE STAGE ride_stage;
+
+CREATE OR REPLACE FILE FORMAT csv_format
+TYPE='CSV'
+SKIP_HEADER=1;
+CREATE OR REPLACE FILE FORMAT json_format
+TYPE='JSON';
+
+COPY INTO rider
+FROM @ride_stage/riders.csv
+FILE_FORMAT = csv_format;
+
+SELECT * FROM rider;
+
+COPY INTO driver
+FROM @ride_stage/drivers.csv
+FILE_FORMAT = (FORMAT_NAME='csv_format');
+
+SELECT * FROM driver;
+
+COPY INTO ride
+FROM @ride_stage/rides.csv
+FILE_FORMAT = (FORMAT_NAME='csv_format');
+
+SELECT * FROM ride;
+
+COPY INTO payment_transactions
+FROM @ride_stage/payment_transactions.csv
+FILE_FORMAT = (FORMAT_NAME='csv_format');
+
+SELECT * FROM payment_transactions;
+
+COPY INTO ride_alerts
+FROM @ride_stage/ride_alerts.csv
+FILE_FORMAT = (FORMAT_NAME='csv_format');
+
+SELECT * FROM ride_alerts;
+
+SELECT *
+FROM ride
+WHERE fareAmount <= 0;
+
+SELECT *
+FROM ride
+WHERE rideStatus='Cancelled';
+
+SELECT *
+FROM ride
+WHERE rideDistance < 0;
+
+SELECT rideId, COUNT(*)
+FROM ride
+GROUP BY rideId
+HAVING COUNT(*) > 1;
+
+SELECT transactionId, COUNT(*)
+FROM payment
+GROUP BY transactionId
+HAVING COUNT(*) > 1;
+
+SELECT r.rideId,
+       d.driverName,
+       d.driverStatus
+FROM ride r
+JOIN driver d
+ON r.driverId = d.driverId
+WHERE d.driverStatus='Inactive';
+
+SELECT *
+FROM alert
+WHERE riskScore IS NULL;
+
+CREATE OR REPLACE TABLE DIM_RIDER AS
+SELECT
+    riderId,
+    riderName,
+    city,
+    riderStatus
+FROM rider;
+
+CREATE OR REPLACE TABLE DIM_DRIVER AS
+SELECT
+    driverId,
+    driverName,
+    vehicleType,
+    driverStatus
+FROM driver;
+
+CREATE OR REPLACE TABLE DIM_PAYMENT AS
+SELECT
+    transactionId,
+    rideId,
+    paymentAmount,
+    paymentMode,
+    paymentStatus
+FROM payment_transactions;
+
+CREATE OR REPLACE TABLE DIM_ALERT AS
+SELECT
+    alertId,
+    rideId,
+    alertReason,
+    riskScore,
+    alertStatus
+FROM ride_alerts;
+
+CREATE OR REPLACE TABLE FACT_RIDES AS
+SELECT
+    rideId,
+    riderId,
+    driverId,
+    rideDistance,
+    fareAmount,
+    rideStatus
+FROM ride;
+
+SELECT * FROM DIM_RIDER;
+SELECT * FROM DIM_DRIVER;
+SELECT * FROM FACT_RIDES;
+SELECT * FROM DIM_PAYMENT;
+SELECT * FROM DIM_ALERT;
+
+SELECT
+    f.rideId,
+    r.riderName,
+    d.driverName,
+    f.rideDistance,
+    f.fareAmount,
+    f.rideStatus
+FROM FACT_RIDES f
+JOIN DIM_RIDER r
+ON f.riderId = r.riderId
+JOIN DIM_DRIVER d
+ON f.driverId = d.driverId;
+
+SELECT
+    driverId,
+    SUM(fareAmount) AS total_revenue
+FROM FACT_RIDES
+GROUP BY driverId
+ORDER BY total_revenue DESC;
+
+SELECT
+    r.city,
+    COUNT(*) AS total_rides
+FROM FACT_RIDES f
+JOIN DIM_RIDER r
+ON f.riderId = r.riderId
+GROUP BY r.city
+ORDER BY total_rides DESC;
+
+SELECT
+    driverId,
+    COUNT(*) AS completed_rides
+FROM FACT_RIDES
+WHERE rideStatus='Completed'
+GROUP BY driverId
+ORDER BY completed_rides DESC;
+
+SELECT
+    rideStatus,
+    COUNT(*) AS total
+FROM FACT_RIDES
+GROUP BY rideStatus;
+
+CREATE OR REPLACE STREAM ride_stream
+ON TABLE FACT_RIDES;
+
+SELECT * FROM ride_stream;
+
+CREATE OR REPLACE DYNAMIC TABLE DT_REVENUE
+TARGET_LAG = '1 minute'
+WAREHOUSE = ride_wh
+AS
+SELECT
+    driverId,
+    SUM(fareAmount) AS total_revenue
+FROM FACT_RIDES
+GROUP BY driverId;
+CREATE OR REPLACE TASK revenue_task
+WAREHOUSE = ride_wh
+SCHEDULE = '1 MINUTE'
+AS
+INSERT INTO FACT_RIDES
+SELECT * FROM ride_stream;
+
+ALTER TASK revenue_task RESUME;
+
+SHOW TASKS;
+
+CREATE ROLE fleet_admin;
+CREATE ROLE fleet_analyst;
+CREATE ROLE fleet_viewer;
+
+GRANT USAGE ON DATABASE ride_db TO ROLE fleet_admin;
+GRANT USAGE ON DATABASE ride_db TO ROLE fleet_analyst;
+GRANT USAGE ON DATABASE ride_db TO ROLE fleet_viewer;
+
+GRANT USAGE ON SCHEMA ride_db.fleet TO ROLE fleet_admin;
+GRANT USAGE ON SCHEMA ride_db.fleet TO ROLE fleet_analyst;
+GRANT USAGE ON SCHEMA ride_db.fleet TO ROLE fleet_viewer;
+
+GRANT ALL ON ALL TABLES IN SCHEMA ride_db.fleet TO ROLE fleet_admin;
+GRANT SELECT ON ALL TABLES IN SCHEMA ride_db.fleet TO ROLE fleet_analyst;
+GRANT SELECT ON ALL TABLES IN SCHEMA ride_db.fleet TO ROLE fleet_viewer;
+
+CREATE OR REPLACE MASKING POLICY mobile_mask
+AS (val STRING)
+RETURNS STRING ->
+    CONCAT('XXXXX', RIGHT(val,5));
+
+ALTER TABLE rider
+MODIFY COLUMN mobileNumber
+SET MASKING POLICY mobile_mask;
+
+SELECT riderName, mobileNumber
+FROM rider;
